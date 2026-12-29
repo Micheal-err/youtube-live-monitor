@@ -1,13 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { io } from "socket.io-client";
 import {
-  Activity, AlertCircle, Check, ChevronDown, CircleHelp, ExternalLink,
-  LayoutGrid, Link2, LoaderCircle, MonitorPlay, Pause, Play, Radio,
+  Activity, AlertCircle, ChevronDown, CircleHelp, ExternalLink,
+  LayoutGrid, Link2, MonitorPlay, Pause, Play, Radio,
   RefreshCw, Server, ShieldCheck, Signal, Square, Wifi, Youtube
 } from "lucide-react";
 
-const API = import.meta.env.VITE_API_URL || "";
+const API = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
+const IS_LOCALHOST = typeof window !== "undefined" && ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
+const BACKEND_ENABLED = Boolean(API) || IS_LOCALHOST;
 const PANEL_COUNT = 50;
+const VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 
 function parseYouTubeId(input) {
   try {
@@ -22,7 +25,7 @@ function parseYouTubeId(input) {
   return null;
 }
 
-function Panel({ number, state, active }) {
+function Panel({ number, state, active, hasVideo, playerContainerRef }) {
   const isMain = number === 1;
   const label = isMain ? "Primary player" : "Mirrored monitor";
   return (
@@ -33,12 +36,18 @@ function Panel({ number, state, active }) {
       </div>
       <div className="panel-preview">
         {isMain ? (
-          <div id="youtube-player" className="youtube-player">
-            {!active && <div className="player-empty"><Youtube size={25}/><span>Primary stream player</span></div>}
+          <div className="youtube-player-wrap">
+            <div ref={playerContainerRef} className="youtube-player" />
+            {!hasVideo && (
+              <div className="player-empty">
+                <Youtube size={25} />
+                <span>Primary stream player</span>
+              </div>
+            )}
           </div>
         ) : (
           <div className="mirror-preview">
-            <div className="mirror-icon"><MonitorPlay size={22}/></div>
+            <div className="mirror-icon"><MonitorPlay size={22} /></div>
             <span>Monitoring mirror</span>
             <small>Shared player telemetry</small>
           </div>
@@ -57,22 +66,50 @@ export default function App() {
   const [videoId, setVideoId] = useState("");
   const [playerStatus, setPlayerStatus] = useState("idle");
   const [serverOnline, setServerOnline] = useState(false);
+  const [standalone, setStandalone] = useState(!BACKEND_ENABLED);
   const [error, setError] = useState("");
   const [lastEvent, setLastEvent] = useState("Waiting for a stream URL");
-  const [muted, setMuted] = useState(true);
   const [showInfo, setShowInfo] = useState(false);
   const playerRef = useRef(null);
+  const playerContainerRef = useRef(null);
   const ytReadyRef = useRef(false);
+  const waitTimerRef = useRef(null);
+  const videoIdRef = useRef("");
   const socketRef = useRef(null);
   const active = ["playing", "buffering", "paused"].includes(playerStatus);
 
   const panels = useMemo(() => Array.from({ length: PANEL_COUNT }, (_, i) => i + 1), []);
 
+  const clearWaitTimer = useCallback(() => {
+    if (waitTimerRef.current) {
+      clearTimeout(waitTimerRef.current);
+      waitTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
-    const socket = io(API || window.location.origin, { path: "/socket.io" });
+    if (!BACKEND_ENABLED) {
+      setStandalone(true);
+      setServerOnline(false);
+      return;
+    }
+    const socket = io(API || window.location.origin, {
+      path: "/socket.io",
+      reconnectionAttempts: 5
+    });
     socketRef.current = socket;
-    socket.on("connect", () => setServerOnline(true));
+    socket.on("connect", () => {
+      setStandalone(false);
+      setServerOnline(true);
+    });
     socket.on("disconnect", () => setServerOnline(false));
+    socket.on("connect_error", () => setServerOnline(false));
+    socket.io.on("reconnect_failed", () => setStandalone(true));
+    socket.on("stream:configured", (stream) => {
+      if (stream?.videoId && stream.videoId !== videoIdRef.current) {
+        setLastEvent(`Configured ${stream.videoId}`);
+      }
+    });
     socket.on("stream:cleared", () => setLastEvent("Stream cleared"));
     return () => socket.disconnect();
   }, []);
@@ -80,7 +117,7 @@ export default function App() {
   useEffect(() => {
     const loadApi = () => {
       if (window.YT?.Player) { ytReadyRef.current = true; return; }
-      if (document.querySelector('script[data-youtube-api]')) return;
+      if (document.querySelector("script[data-youtube-api]")) return;
       const tag = document.createElement("script");
       tag.src = "https://www.youtube.com/iframe_api";
       tag.dataset.youtubeApi = "true";
@@ -92,25 +129,44 @@ export default function App() {
       };
     };
     loadApi();
-    return () => { try { playerRef.current?.destroy(); } catch {} };
-  }, []);
+    return () => {
+      clearWaitTimer();
+      try { playerRef.current?.destroy(); } catch {}
+      playerRef.current = null;
+      if (playerContainerRef.current) playerContainerRef.current.innerHTML = "";
+    };
+  }, [clearWaitTimer]);
 
-  const sendStatus = useCallback((status, extra = {}) => {
+  const sendStatus = useCallback((status, extra = {}, explicitVideoId) => {
     setPlayerStatus(status);
     setLastEvent(`Player ${status}`);
-    socketRef.current?.emit("player:status", { videoId, status, ...extra });
-  }, [videoId]);
+    socketRef.current?.emit("player:status", {
+      videoId: explicitVideoId ?? videoIdRef.current,
+      status,
+      ...extra
+    });
+  }, []);
+
+  const destroyPlayer = useCallback(() => {
+    clearWaitTimer();
+    try { playerRef.current?.destroy(); } catch {}
+    playerRef.current = null;
+    if (playerContainerRef.current) playerContainerRef.current.innerHTML = "";
+  }, [clearWaitTimer]);
 
   const createPlayer = useCallback((id) => {
     if (!window.YT?.Player) {
       setError("YouTube player API is still loading. Try again in a moment.");
       return;
     }
-    try { playerRef.current?.destroy(); } catch {}
-    const host = document.getElementById("youtube-player");
-    if (!host) return;
-    host.innerHTML = "";
-    playerRef.current = new window.YT.Player(host, {
+    const container = playerContainerRef.current;
+    if (!container) return;
+    destroyPlayer();
+    const mount = document.createElement("div");
+    mount.style.width = "100%";
+    mount.style.height = "100%";
+    container.appendChild(mount);
+    playerRef.current = new window.YT.Player(mount, {
       width: "100%",
       height: "100%",
       videoId: id,
@@ -128,65 +184,124 @@ export default function App() {
             : event.data === states.PAUSED ? "paused"
             : event.data === states.ENDED ? "ended"
             : event.data === states.CUED ? "ready" : "idle";
-          sendStatus(status);
+          sendStatus(status, {}, id);
         },
         onError: (event) => {
-          const messages = { 2: "Invalid video ID or parameter.", 5: "HTML5 player error.", 100: "Video unavailable or removed.", 101: "Embedding is disabled by the owner.", 150: "Embedding is disabled by the owner.", 153: "Referer or client identity could not be verified." };
+          const messages = {
+            2: "Invalid video ID or parameter.",
+            5: "HTML5 player error.",
+            100: "Video unavailable or removed.",
+            101: "Embedding is disabled by the owner.",
+            150: "Embedding is disabled by the owner.",
+            153: "Referer or client identity could not be verified."
+          };
           setError(messages[event.data] || `YouTube player error (${event.data}).`);
-          sendStatus("error", { code: event.data });
+          sendStatus("error", { code: event.data }, id);
         }
       }
     });
-  }, [sendStatus]);
+  }, [destroyPlayer, sendStatus]);
 
   const connectStream = async (e) => {
     e?.preventDefault();
     setError("");
+    clearWaitTimer();
     const id = parseYouTubeId(url);
-    if (!id || !/^[a-zA-Z0-9_-]{11}$/.test(id)) {
+    if (!id || !VIDEO_ID_RE.test(id)) {
       setError("Paste a valid YouTube watch, live, youtu.be, or embed URL.");
       return;
     }
+    videoIdRef.current = id;
     setVideoId(id);
     setPlayerStatus("loading");
-    try {
-      const response = await fetch(`${API}/api/stream`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ videoId: id, url })
-      });
-      if (!response.ok) throw new Error((await response.json()).error || "Could not configure stream.");
-      setLastEvent("Stream configured");
-      const waitForApi = () => {
-        if (window.YT?.Player) createPlayer(id);
-        else setTimeout(waitForApi, 250);
-      };
-      waitForApi();
-    } catch (err) {
-      setError(err.message || "Could not reach the monitor server.");
-      setPlayerStatus("error");
+
+    if (BACKEND_ENABLED) {
+      try {
+        const response = await fetch(`${API}/api/stream`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ videoId: id, url: url.trim() })
+        });
+        if (response.ok) {
+          setStandalone(false);
+          setLastEvent("Stream configured");
+        } else if (response.status === 404) {
+          setStandalone(true);
+          setLastEvent("Stream loaded (local mode)");
+        } else {
+          const data = await response.json().catch(() => ({}));
+          throw new Error(data.error || "Could not configure stream.");
+        }
+      } catch (err) {
+        if (err instanceof TypeError) {
+          setStandalone(true);
+          setLastEvent("Stream loaded (local mode)");
+        } else {
+          setError(err.message || "Could not reach the monitor server.");
+          setPlayerStatus("error");
+          return;
+        }
+      }
+    } else {
+      setLastEvent("Stream loaded (local mode)");
     }
+
+    let attempts = 0;
+    const maxAttempts = 40;
+    const waitForApi = () => {
+      if (videoIdRef.current !== id) return;
+      if (window.YT?.Player) {
+        createPlayer(id);
+        return;
+      }
+      attempts += 1;
+      if (attempts >= maxAttempts) {
+        setError("YouTube player API failed to load. Check your network or ad blocker.");
+        setPlayerStatus("error");
+        return;
+      }
+      waitTimerRef.current = setTimeout(waitForApi, 250);
+    };
+    waitForApi();
   };
 
   const play = () => {
-    if (!playerRef.current) return;
+    if (typeof playerRef.current?.playVideo !== "function") {
+      setError("Player is not ready yet.");
+      return;
+    }
     try {
       playerRef.current.unMute();
       playerRef.current.playVideo();
-      setMuted(false);
-    } catch { setError("Player is not ready yet."); }
+    } catch {
+      setError("Player is not ready yet.");
+    }
   };
-  const pause = () => playerRef.current?.pauseVideo();
+
+  const pause = () => {
+    if (typeof playerRef.current?.pauseVideo === "function") {
+      playerRef.current.pauseVideo();
+    }
+  };
+
   const stop = () => {
-    playerRef.current?.stopVideo();
+    if (typeof playerRef.current?.stopVideo === "function") {
+      playerRef.current.stopVideo();
+    }
     sendStatus("stopped");
   };
+
   const clear = async () => {
-    try { await fetch(`${API}/api/stream/clear`, { method: "POST" }); } catch {}
-    try { playerRef.current?.destroy(); } catch {}
-    playerRef.current = null;
-    setVideoId(""); setUrl(""); setPlayerStatus("idle"); setError(""); setLastEvent("Waiting for a stream URL");
-    const host = document.getElementById("youtube-player");
-    if (host) host.innerHTML = '<div class="player-empty"><span>Primary stream player</span></div>';
+    videoIdRef.current = "";
+    destroyPlayer();
+    setVideoId("");
+    setUrl("");
+    setPlayerStatus("idle");
+    setError("");
+    setLastEvent("Waiting for a stream URL");
+    if (BACKEND_ENABLED && serverOnline) {
+      try { await fetch(`${API}/api/stream/clear`, { method: "POST" }); } catch {}
+    }
   };
 
   return (
@@ -199,7 +314,7 @@ export default function App() {
         <div className="side-label side-label-bottom">SYSTEM</div>
         <div className="side-link"><Server size={17}/> Server status</div>
         <div className="sidebar-bottom">
-          <div className="server-card"><span className={`server-indicator ${serverOnline ? "online" : ""}`}/><div><b>{serverOnline ? "Control server online" : "Connecting to server"}</b><small>Control plane only</small></div></div>
+          <div className="server-card"><span className={`server-indicator ${serverOnline || standalone ? "online" : ""}`}/><div><b>{serverOnline ? "Control server online" : standalone ? "Browser-only mode" : "Connecting to server"}</b><small>{standalone ? "No backend configured" : "Control plane only"}</small></div></div>
           <div className="user-chip"><div className="avatar">M</div><div><b>Monitor workspace</b><small>Local instance</small></div><ChevronDown size={15}/></div>
         </div>
       </aside>
@@ -208,7 +323,7 @@ export default function App() {
         <header className="topbar"><div className="breadcrumb">Workspace <span>/</span> <b>Live monitor</b></div><div className="top-actions"><span className="secure-label"><ShieldCheck size={14}/> Private monitoring</span><button className="icon-button" onClick={() => setShowInfo(!showInfo)} aria-label="About"><CircleHelp size={18}/></button></div></header>
         <section className="page-heading">
           <div><div className="eyebrow"><span className="pulse"/>{videoId ? "STREAM CONFIGURED" : "MONITORING WORKSPACE"}</div><h1>Live stream monitor</h1><p>One primary YouTube player with 50 synchronized monitoring tiles.</p></div>
-          <div className="heading-right"><div className="live-chip"><span className="status-dot"/> {playerStatus.toUpperCase()}</div><div className="updated">Updated just now</div></div>
+          <div className="heading-right"><div className={`live-chip ${playerStatus === "error" ? "is-error" : active ? "is-live" : ""}`}><span className={`status-dot ${active ? "is-live" : playerStatus === "error" ? "is-error" : ""}`}/> {playerStatus.toUpperCase()}</div><div className="updated">Updated just now</div></div>
         </section>
 
         <section className="control-card">
@@ -225,13 +340,13 @@ export default function App() {
         <section className="stats-grid">
           <div className="stat-card"><div className="stat-top"><span>MONITOR TILES</span><LayoutGrid size={16}/></div><div className="stat-value">50 <small>/ 50</small></div><div className="stat-foot"><span className="foot-neutral">Configured</span><span>Fixed grid</span></div></div>
           <div className="stat-card"><div className="stat-top"><span>PRIMARY PLAYER</span><MonitorPlay size={16}/></div><div className="stat-value">{playerStatus === "playing" ? "Playing" : playerStatus === "idle" ? "Idle" : playerStatus}</div><div className="stat-foot"><span className={playerStatus === "playing" ? "foot-good" : "foot-neutral"}>{playerStatus === "playing" ? "Receiving playback" : "Awaiting playback"}</span><span>1 instance</span></div></div>
-          <div className="stat-card"><div className="stat-top"><span>CONTROL SERVER</span><Wifi size={16}/></div><div className="stat-value">{serverOnline ? "Online" : "Offline"}</div><div className="stat-foot"><span className={serverOnline ? "foot-good" : "foot-warn"}>{serverOnline ? "Socket connected" : "Reconnecting"}</span><span>Port 4000</span></div></div>
+          <div className="stat-card"><div className="stat-top"><span>CONTROL SERVER</span><Wifi size={16}/></div><div className="stat-value">{serverOnline ? "Online" : standalone ? "Local" : "Offline"}</div><div className="stat-foot"><span className={serverOnline ? "foot-good" : standalone ? "foot-neutral" : "foot-warn"}>{serverOnline ? "Socket connected" : standalone ? "Client-side playback" : "Reconnecting"}</span><span>{standalone ? "Static host" : "Port 4000"}</span></div></div>
           <div className="stat-card"><div className="stat-top"><span>LAST EVENT</span><Activity size={16}/></div><div className="stat-value event-value">{lastEvent}</div><div className="stat-foot"><span className="foot-neutral">Realtime telemetry</span><span>Socket.IO</span></div></div>
         </section>
 
         <section className="grid-section">
           <div className="section-heading"><div><h2>Monitoring grid <span>50</span></h2><p>One playback source · shared status across all tiles</p></div><div className="grid-legend"><span><i className="legend-live"/> Active</span><span><i className="legend-idle"/> Waiting</span></div></div>
-          <div className="monitor-grid">{panels.map(n => <Panel key={n} number={n} state={playerStatus} active={active}/>)}</div>
+          <div className="monitor-grid">{panels.map(n => <Panel key={n} number={n} state={playerStatus} active={active} hasVideo={Boolean(videoId)} playerContainerRef={n === 1 ? playerContainerRef : undefined}/>)}</div>
         </section>
         <footer className="footer"><span> SIGNAL MONITOR <span className="footer-dot">·</span> LOCAL INSTANCE</span><span>Video traffic bypasses your server <span className="footer-dot">·</span> Built with React + Socket.IO</span></footer>
       </main>
